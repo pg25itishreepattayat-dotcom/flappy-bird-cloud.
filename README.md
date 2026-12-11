@@ -1,15 +1,15 @@
-# SKY FLAP — Retro Arcade Flappy Bird
+# SKY FLAP — Retro Arcade Flappy Bird (Firebase Cloud Edition)
 
-A retro arcade Flappy Bird-style browser game built with **HTML5 Canvas**, **CSS**, and **vanilla JavaScript** (no React, external game engines, or paid APIs).
+A retro arcade Flappy Bird-style browser game built with **HTML5 Canvas**, **CSS**, **vanilla JavaScript (ES Modules)**, **Firebase Anonymous Authentication**, **Cloud Firestore**, and **Firebase Hosting** — compatible with the free **Firebase Spark plan**.
 
-> **Current Storage Mode:** **LOCAL ONLY** (`localStorage`). Nickname, personal best, sound preference, and the leaderboard are stored locally in the browser. Firebase/cloud sync is intentionally not connected yet.
+**Live Website:** https://itishree-flappy-bird.web.app
 
 ---
 
 ## Features
 
 - **Retro Arcade Styling**: Cabinet bezel, pixel-inspired Canvas rendering, animated bird sprite, parallax clouds & city skyline, dynamic sky palettes by level, impact flash, and screen shake.
-- **Nickname Entry & Pilot Badge**: Prompts for a 2–12 character pilot nickname on first visit (persisted in `localStorage`) and allows changing it anytime.
+- **Nickname Entry & Pilot Badge**: Prompts for a 2–12 character pilot nickname (`[A-Za-z0-9 _-]`) saved locally in `localStorage`, and allows changing it anytime.
 - **Progressive Difficulty (`computeDifficulty`)**:
   - Levels advance every 5 points (up to Level 10).
   - Pipe scroll speed increases from `148 px/s` to `256 px/s`.
@@ -22,7 +22,9 @@ A retro arcade Flappy Bird-style browser game built with **HTML5 Canvas**, **CSS
   - **Gold**: `30+`
   - **Platinum**: `50+`
 - **Web Audio Chiptune SFX (`RetroSoundEngine`)**: Synthesized retro sound effects for flapping, scoring, leveling up, UI clicks, and crashes, with a persisted mute toggle.
-- **LOCAL Leaderboard Panel**: Displays the top 10 local runs with rank, pilot nickname, level, medal badge, and score, plus a two-click **RESET LOCAL** control.
+- **Global Top 10 Real-Time Leaderboard (`CLOUD` / `OFFLINE`)**:
+  - Live Top 10 leaderboard powered by Cloud Firestore (`onSnapshot`).
+  - Displays `CLOUD` when connected to Firestore or `OFFLINE` if network/Firebase is unavailable, keeping full local gameplay active.
 
 ---
 
@@ -35,55 +37,82 @@ A retro arcade Flappy Bird-style browser game built with **HTML5 Canvas**, **CSS
 | `Enter` | Start flight from start screen / fly again from game over |
 | `M` | Toggle SFX mute (`SFX ON` / `SFX OFF`) |
 
-*(Note: A short `450 ms` cooldown prevents accidental instant restart from rapid flapping right at crash.)*
-
 ---
 
 ## Project Structure
 
 ```text
 .
+├── .firebaserc        # Targets Firebase project `itishree-flappy-bird`
+├── firebase.json      # Configures Firestore rules and Firebase Hosting (`public/`)
+├── firestore.rules    # Strict Cloud Firestore security rules for `leaderboard`
 ├── .gitignore
 ├── README.md
 └── public/
-    ├── index.html   # Arcade shell, HUD, overlays (nickname/start/gameover), LOCAL leaderboard & milestones
-    ├── style.css    # Retro arcade styling, responsive grid, medal badges, overlay cards
-    └── game.js      # Canvas game loop, physics, Web Audio synth, and LocalStorageProvider
+    ├── index.html     # Arcade shell, HUD, overlays, Global Top 10 Leaderboard & Milestones
+    ├── style.css      # Retro arcade styling, responsive grid, CLOUD/OFFLINE status badges
+    └── game.js        # Canvas game engine, Firebase SDK integration, and local fallback
 ```
 
 ---
 
-## Architecture & Current `localStorage` Implementation
+## Cloud Architecture & Security
 
-All persistence and leaderboard operations in `public/game.js` are encapsulated inside `LocalStorageProvider`, separate from `SkyFlapGame` (rendering, physics, and input) and `RetroSoundEngine` (Web Audio synthesis).
+### 1. Firebase Initialization & Anonymous Auth
+- `public/game.js` initializes the Firebase Web SDK (`v13.5.0`) via ES module CDN imports (`firebase-app.js`, `firebase-auth.js`, `firebase-firestore.js`, and optional `firebase-analytics.js`).
+- `CloudLeaderboardService` calls `signInAnonymously(auth)` via `onAuthStateChanged` to assign each browser/player a persistent Firebase `uid`.
 
-### `localStorage` Keys Used
+### 2. Cloud Firestore Data Model (`leaderboard`)
+- Collection: `leaderboard`
+- Document ID: Authenticated user's `uid`
+- Document fields:
+  - `playerName` (`string`, 2–12 characters matching `^[A-Za-z0-9 _-]+$`)
+  - `bestScore` (`int`, `0..100000`)
+  - `updatedAt` (Firestore `serverTimestamp()`)
 
-| Key | Purpose |
-| --- | --- |
-| `skyflap_nickname_v1` | Saved pilot nickname (uppercase, max 12 chars) |
-| `skyflap_best_score_v1` | Highest local score achieved |
-| `skyflap_local_leaderboard_v1` | JSON array of up to 10 top local runs (`id`, `nickname`, `score`, `level`, `medal`, `timestamp`) |
-| `skyflap_sfx_muted_v1` | Persisted mute preference (`"true"` / `"false"`) |
+### 3. Transactions & Real-Time Updates
+- **Personal Best Only (`runTransaction`)**: At game over, `submitPersonalBest` runs only when the player beats their previous best (> 0). Inside a Firestore transaction, it reads `leaderboard/{uid}` and writes only if the new `bestScore` is strictly higher than the stored `bestScore`.
+- **Single Real-Time Listener (`onSnapshot`)**: The Top 10 global leaderboard subscribes once to `query(collection(db, 'leaderboard'), orderBy('bestScore', 'desc'), limit(10))` with `includeMetadataChanges: true`, updating the UI automatically without polling.
+- **No Auto-Migration**: Existing local leaderboard records in `localStorage` are never uploaded automatically to Firestore.
 
-### Future Cloud Integration
+### 4. Offline Resilience & `localStorage`
+- `LocalStorageProvider` persists `skyflap_nickname_v1`, `skyflap_sfx_muted_v1`, and an offline fallback `skyflap_best_score_v1`.
+- If Firebase Auth or Firestore cannot connect, the status badge switches to `OFFLINE` and gameplay continues locally without errors.
 
-`LocalStorageProvider` exposes a clean boundary (`getNickname`, `setNickname`, `getPersonalBest`, `submitRun`, `getLeaderboard`, `clearLeaderboard`) so a future Firebase/cloud provider can be swapped in without rewriting the core game loop or Canvas rendering logic.
+### 5. Firestore Security Rules (`firestore.rules`)
+- **Read**: Allowed only when `request.auth != null`.
+- **Create**: Allowed only for `request.auth.uid == userId` with exact schema validation (`playerName`, `bestScore`, `updatedAt == request.time`).
+- **Update**: Allowed only for `request.auth.uid == userId`, valid schema, and `request.resource.data.bestScore > resource.data.bestScore` (prevents score decreases).
+- **Delete & Other Paths**: Explicitly denied (`allow delete: if false`).
 
 ---
 
-## Running Locally
+## Running Locally & Deploying to Firebase
 
-Serve the `public/` directory with any static HTTP server, for example:
-
-```powershell
-npx --yes serve public
-```
-
-or with Python:
+Serve `public/` over HTTP (ES modules require an HTTP server rather than `file://`):
 
 ```powershell
 python -m http.server 4173 --directory public
 ```
 
-Then open `http://localhost:4173` (or the printed local URL) in your browser.
+### Firebase Deployment (Free Spark Plan)
+
+1. Authenticate with the Firebase CLI (if not already logged in):
+
+```powershell
+firebase login
+```
+
+2. Deploy Firestore security rules only:
+
+```powershell
+firebase deploy --only firestore:rules --project itishree-flappy-bird
+```
+
+3. Deploy static assets in `public/` to Firebase Hosting:
+
+```powershell
+firebase deploy --only hosting --project itishree-flappy-bird
+```
+
+Live Hosting URL: https://itishree-flappy-bird.web.app

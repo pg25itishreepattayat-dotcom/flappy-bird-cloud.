@@ -53,7 +53,7 @@
               <div class="overlay-inner">
                 <p class="overlay-eyebrow">PLAYER REGISTRATION</p>
                 <h2 id="nicknameHeading" class="overlay-title">ENTER NICKNAME</h2>
-                <p class="overlay-desc">Saved locally in this browser for your personal best and LOCAL leaderboard.</p>
+                <p class="overlay-desc">Saved locally for your pilot profile. Your personal best syncs to the global leaderboard when connected.</p>
                 <form id="nicknameForm" class="nickname-form" novalidate>
                   <label for="nicknameInput" class="sr-only">Nickname</label>
                   <input
@@ -140,15 +140,15 @@
         </div>
       </section>
 
-      <!-- Right / Secondary: LOCAL Leaderboard & Milestones -->
-      <aside class="side-panel" aria-label="Local Leaderboard and Milestones">
+      <!-- Right / Secondary: Global Leaderboard & Milestones -->
+      <aside class="side-panel" aria-label="Global Leaderboard and Milestones">
         <section class="retro-panel leaderboard-panel">
           <div class="panel-header">
             <div>
-              <h2 class="panel-title">LEADERBOARD</h2>
-              <p class="panel-subtitle">Browser storage only</p>
+              <h2 class="panel-title">GLOBAL LEADERBOARD</h2>
+              <p class="panel-subtitle">Top 10 players • Real-time</p>
             </div>
-            <span class="local-tag" title="Stored locally in this browser's localStorage">LOCAL</span>
+            <span id="cloudStatusBadge" class="status-badge status-offline" title="Firebase Cloud Sync Status">OFFLINE</span>
           </div>
 
           <ol id="leaderboardList" class="leaderboard-list">
@@ -156,8 +156,8 @@
           </ol>
 
           <div class="panel-footer">
-            <span class="storage-note">LOCAL ONLY • Cloud sync slot ready</span>
-            <button id="clearScoresBtn" class="btn-mini btn-danger-outline" type="button">RESET LOCAL</button>
+            <span id="cloudStatusNote" class="storage-note">Connecting to Firebase...</span>
+            <span id="playerUidBadge" class="uid-tag" title="Anonymous Player ID">UID: ---</span>
           </div>
         </section>
 
@@ -193,6 +193,6 @@
     </main>
   </div>
 
-  <script src="game.js"></script>
+  <script type="module" src="game.js"></script>
 </body>
 </html>

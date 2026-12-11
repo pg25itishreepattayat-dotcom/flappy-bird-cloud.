@@ -583,14 +583,33 @@ body {
   color: var(--text-muted);
 }
 
-.local-tag {
-  background: rgba(77, 238, 234, 0.14);
-  color: var(--accent-cyan);
-  border: 2px solid var(--accent-cyan);
+.status-badge {
   padding: 3px 8px;
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 1.4px;
+  border: 2px solid var(--border-pixel);
+}
+
+.status-badge.status-cloud {
+  background: rgba(92, 230, 126, 0.16);
+  color: var(--accent-green);
+  border-color: var(--accent-green);
+}
+
+.status-badge.status-offline {
+  background: rgba(255, 138, 61, 0.16);
+  color: var(--accent-orange);
+  border-color: var(--accent-orange);
+}
+
+.uid-tag {
+  font-size: 10px;
+  color: var(--accent-cyan);
+  background: #0e1426;
+  border: 1px solid #243054;
+  padding: 3px 7px;
+  letter-spacing: 0.6px;
 }
 
 .leaderboard-list {

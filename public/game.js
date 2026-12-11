@@ -1,15 +1,46 @@
-'use strict';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.5.0/firebase-app.js';
+import {
+  getAnalytics,
+  isSupported as isAnalyticsSupported,
+} from 'https://www.gstatic.com/firebasejs/13.5.0/firebase-analytics.js';
+import {
+  getAuth,
+  signInAnonymously,
+  onAuthStateChanged,
+} from 'https://www.gstatic.com/firebasejs/13.5.0/firebase-auth.js';
+import {
+  getFirestore,
+  collection,
+  doc,
+  getDoc,
+  query,
+  orderBy,
+  limit,
+  onSnapshot,
+  runTransaction,
+  serverTimestamp,
+} from 'https://www.gstatic.com/firebasejs/13.5.0/firebase-firestore.js';
 
 /**
- * SKY FLAP — Retro Arcade Canvas Game
+ * SKY FLAP — Retro Arcade Canvas Game (Firebase Cloud Leaderboard Edition)
  * ---------------------------------------------------------------------------
- * Architecture note for future cloud integration:
- * All persistence and leaderboard operations go through `StorageService`.
- * Right now `StorageService` uses `LocalLeaderboardProvider` (localStorage).
- * When Firebase/cloud sync is added later, implement an async provider with
- * the same interface (`getNickname`, `setNickname`, `getPersonalBest`,
- * `submitRun`, `getLeaderboard`, `clearLeaderboard`) and swap it in here.
+ * - Firebase Anonymous Auth assigns each browser/player a persistent UID.
+ * - Cloud Firestore `leaderboard/{uid}` stores { playerName, bestScore, updatedAt }.
+ * - Transactions guarantee scores only update on a strictly higher personal best.
+ * - One real-time `onSnapshot` listener keeps the Top 10 global leaderboard live.
+ * - If Firebase is unreachable/offline, the game switches to OFFLINE mode and
+ *   preserves full local gameplay and local personal best tracking.
  */
+
+const FIREBASE_CONFIG = Object.freeze({
+  apiKey: 'AIzaSyCjFrXwg9hkSZvtsr0y6mCyGSwoAD-bEuM',
+  authDomain: 'itishree-flappy-bird.firebaseapp.com',
+  projectId: 'itishree-flappy-bird',
+  storageBucket: 'itishree-flappy-bird.firebasestorage.app',
+  messagingSenderId: '114371974000',
+  appId: '1:114371974000:web:e65b3ddd9294a2d38ab5b5',
+  measurementId: 'G-F0K2Y2EMX0',
+});
 
 const GAME_CONFIG = Object.freeze({
   WIDTH: 400,
@@ -83,8 +114,8 @@ function computeDifficulty(score) {
 }
 
 /**
- * Local-only Storage & Leaderboard Provider (localStorage).
- * Cloud integration (e.g., Firebase Firestore) can replace or wrap this later.
+ * Local Storage Helper for player preferences & offline fallback.
+ * Note: Old local leaderboard entries are intentionally NOT migrated to Firestore.
  */
 class LocalStorageProvider {
   constructor(keys) {
@@ -106,14 +137,6 @@ class LocalStorageProvider {
       return true;
     } catch {
       return false;
-    }
-  }
-
-  _safeRemove(key) {
-    try {
-      window.localStorage.removeItem(key);
-    } catch {
-      // Ignore storage restrictions
     }
   }
 
@@ -143,55 +166,202 @@ class LocalStorageProvider {
   setMuted(muted) {
     this._safeWrite(this.keys.MUTED, muted ? 'true' : 'false');
   }
+}
 
-  getLeaderboard() {
-    const raw = this._safeRead(this.keys.LEADERBOARD, '[]');
+/**
+ * Firebase Auth + Cloud Firestore Real-Time Leaderboard Service
+ */
+class CloudLeaderboardService {
+  constructor(config) {
+    this.config = config;
+    this.app = null;
+    this.auth = null;
+    this.db = null;
+    this.uid = null;
+    this.status = 'OFFLINE'; // 'CLOUD' | 'OFFLINE'
+    this.statusNote = 'Connecting to Firebase...';
+    this.entries = [];
+    this.unsubscribeLeaderboard = null;
+    this.authInitialized = false;
+    this.callbacks = {
+      onStatusChange: () => {},
+      onLeaderboardChange: () => {},
+      onPersonalBestSync: () => {},
+      onUidChange: () => {},
+    };
+  }
+
+  init(callbacks = {}) {
+    this.callbacks = { ...this.callbacks, ...callbacks };
+
+    window.addEventListener('online', () => {
+      if (this.uid && this.db) {
+        this._attachLeaderboardListener();
+      }
+    });
+    window.addEventListener('offline', () => {
+      this._setStatus('OFFLINE', 'Browser offline — local play active');
+    });
+
     try {
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((item) => item && typeof item.nickname === 'string' && Number.isFinite(item.score))
-        .sort((a, b) => b.score - a.score || a.timestamp - b.timestamp)
-        .slice(0, GAME_CONFIG.MAX_LEADERBOARD_ENTRIES);
-    } catch {
-      return [];
+      this.app = initializeApp(this.config);
+      this.auth = getAuth(this.app);
+      this.db = getFirestore(this.app);
+
+      isAnalyticsSupported()
+        .then((supported) => {
+          if (supported && this.app) {
+            getAnalytics(this.app);
+          }
+        })
+        .catch(() => {});
+
+      onAuthStateChanged(this.auth, async (user) => {
+        if (!user) {
+          if (!this.authInitialized) {
+            this.authInitialized = true;
+            try {
+              await signInAnonymously(this.auth);
+            } catch (err) {
+              console.warn('Firebase anonymous auth failed, running offline:', err);
+              this._setStatus('OFFLINE', 'Cloud auth unavailable — local play active');
+            }
+          }
+          return;
+        }
+
+        this.uid = user.uid;
+        this.callbacks.onUidChange(this.uid);
+        await this._syncOwnCloudBest();
+        this._attachLeaderboardListener();
+      });
+    } catch (err) {
+      console.warn('Firebase initialization failed, running offline:', err);
+      this._setStatus('OFFLINE', 'Cloud unavailable — local play active');
     }
   }
 
-  submitRun({ nickname, score, level }) {
-    const currentBest = this.getPersonalBest();
-    const isNewBest = score > currentBest;
-    if (isNewBest) {
-      this.setPersonalBest(score);
-    }
-
-    const medal = getMedalForScore(score);
-    const entry = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      nickname: nickname || 'PILOT',
-      score,
-      level,
-      medal: medal ? medal.id : null,
-      timestamp: Date.now(),
-    };
-
-    const board = this.getLeaderboard();
-    board.push(entry);
-    board.sort((a, b) => b.score - a.score || a.timestamp - b.timestamp);
-    const trimmed = board.slice(0, GAME_CONFIG.MAX_LEADERBOARD_ENTRIES);
-    this._safeWrite(this.keys.LEADERBOARD, JSON.stringify(trimmed));
-
-    return {
-      isNewBest,
-      personalBest: Math.max(currentBest, score),
-      leaderboard: trimmed,
-      entryId: entry.id,
-    };
+  _setStatus(status, note) {
+    this.status = status;
+    this.statusNote = note;
+    this.callbacks.onStatusChange(status, note);
   }
 
-  clearLeaderboard() {
-    this._safeRemove(this.keys.LEADERBOARD);
-    this._safeRemove(this.keys.BEST_SCORE);
+  async _syncOwnCloudBest() {
+    if (!this.db || !this.uid) return;
+    try {
+      const playerRef = doc(this.db, 'leaderboard', this.uid);
+      const snap = await getDoc(playerRef);
+      if (snap.exists()) {
+        const cloudScore = Number(snap.data().bestScore) || 0;
+        this.callbacks.onPersonalBestSync(cloudScore);
+      } else {
+        this.callbacks.onPersonalBestSync(0);
+      }
+    } catch (err) {
+      console.warn('Failed to fetch cloud personal best:', err);
+    }
+  }
+
+  _attachLeaderboardListener() {
+    if (!this.db || !this.uid) return;
+    if (this.unsubscribeLeaderboard) {
+      this.unsubscribeLeaderboard();
+      this.unsubscribeLeaderboard = null;
+    }
+
+    const q = query(
+      collection(this.db, 'leaderboard'),
+      orderBy('bestScore', 'desc'),
+      limit(GAME_CONFIG.MAX_LEADERBOARD_ENTRIES)
+    );
+
+    this.unsubscribeLeaderboard = onSnapshot(
+      q,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        const rows = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data();
+          if (!data || typeof data.playerName !== 'string' || !Number.isFinite(data.bestScore)) {
+            return;
+          }
+          const ts = data.updatedAt && typeof data.updatedAt.toMillis === 'function'
+            ? data.updatedAt.toMillis()
+            : Number.MAX_SAFE_INTEGER;
+          rows.push({
+            uid: docSnap.id,
+            playerName: data.playerName,
+            bestScore: Math.floor(data.bestScore),
+            updatedAtMs: ts,
+          });
+        });
+
+        rows.sort(
+          (a, b) =>
+            b.bestScore - a.bestScore ||
+            a.updatedAtMs - b.updatedAtMs ||
+            a.playerName.localeCompare(b.playerName)
+        );
+
+        this.entries = rows;
+        const isOnline = navigator.onLine !== false && !snapshot.metadata.fromCache;
+        if (isOnline) {
+          this._setStatus('CLOUD', 'Live Firestore sync active');
+        } else {
+          this._setStatus('OFFLINE', 'Cached view — waiting for network');
+        }
+
+        const ownRow = rows.find((r) => r.uid === this.uid);
+        if (ownRow) {
+          this.callbacks.onPersonalBestSync(ownRow.bestScore);
+        }
+        this.callbacks.onLeaderboardChange(rows);
+      },
+      (err) => {
+        console.warn('Firestore leaderboard listener error:', err);
+        this._setStatus('OFFLINE', 'Cloud sync error — local play active');
+        this.callbacks.onLeaderboardChange(this.entries);
+      }
+    );
+  }
+
+  async submitPersonalBest({ playerName, score }) {
+    const cleanScore = Math.max(0, Math.floor(score));
+    if (!this.db || !this.uid || navigator.onLine === false) {
+      return { synced: false, updated: false, bestScore: cleanScore };
+    }
+
+    const cleanName = (playerName || 'PILOT').trim().toUpperCase().slice(0, 12);
+    const playerRef = doc(this.db, 'leaderboard', this.uid);
+
+    try {
+      const txResult = await runTransaction(this.db, async (transaction) => {
+        const snap = await transaction.get(playerRef);
+        if (snap.exists()) {
+          const existingBest = Number(snap.data().bestScore) || 0;
+          if (cleanScore <= existingBest) {
+            return { updated: false, bestScore: existingBest };
+          }
+        } else if (cleanScore <= 0) {
+          return { updated: false, bestScore: 0 };
+        }
+
+        transaction.set(playerRef, {
+          playerName: cleanName,
+          bestScore: cleanScore,
+          updatedAt: serverTimestamp(),
+        });
+        return { updated: true, bestScore: cleanScore };
+      });
+
+      this._setStatus('CLOUD', 'Live Firestore sync active');
+      return { synced: true, ...txResult };
+    } catch (err) {
+      console.warn('Cloud score transaction failed, preserving local play:', err);
+      this._setStatus('OFFLINE', 'Cloud write failed — local play active');
+      return { synced: false, updated: false, bestScore: cleanScore };
+    }
   }
 }
 
@@ -277,6 +447,7 @@ class RetroSoundEngine {
 class SkyFlapGame {
   constructor() {
     this.storage = new LocalStorageProvider(GAME_CONFIG.STORAGE_KEYS);
+    this.cloud = new CloudLeaderboardService(FIREBASE_CONFIG);
     this.sfx = new RetroSoundEngine(this.storage.getMuted());
 
     // DOM Elements
@@ -317,16 +488,18 @@ class SkyFlapGame {
 
     this.leaderboardList = document.getElementById('leaderboardList');
     this.milestonesList = document.getElementById('milestonesList');
-    this.clearScoresBtn = document.getElementById('clearScoresBtn');
+    this.cloudStatusBadge = document.getElementById('cloudStatusBadge');
+    this.cloudStatusNote = document.getElementById('cloudStatusNote');
+    this.playerUidBadge = document.getElementById('playerUidBadge');
 
     // Runtime state
     this.state = 'nickname'; // 'nickname' | 'start' | 'playing' | 'gameover'
     this.nickname = this.storage.getNickname();
-    this.personalBest = this.storage.getPersonalBest();
-    this.lastSubmittedEntryId = null;
+    this.offlineBest = this.storage.getPersonalBest();
+    this.cloudBest = null;
+    this.personalBest = this.offlineBest;
+    this.leaderboardEntries = [];
     this.gameOverAt = 0;
-    this.clearConfirmTimeout = null;
-    this.awaitingClearConfirm = false;
 
     // World entities
     this.bird = this._createInitialBird();
@@ -346,8 +519,31 @@ class SkyFlapGame {
 
     this._bindEvents();
     this._syncAudioUI();
+    this._syncCloudStatusUI('OFFLINE', 'Connecting to Firebase...');
     this._syncHeaderAndStats();
     this._renderLeaderboard();
+
+    this.cloud.init({
+      onStatusChange: (status, note) => {
+        this._syncCloudStatusUI(status, note);
+        this._refreshActivePersonalBest();
+        this._renderLeaderboard();
+      },
+      onLeaderboardChange: (entries) => {
+        this.leaderboardEntries = entries;
+        this._renderLeaderboard();
+      },
+      onPersonalBestSync: (cloudScore) => {
+        this.cloudBest = Math.max(this.cloudBest ?? 0, cloudScore);
+        this._refreshActivePersonalBest();
+        this._syncHeaderAndStats();
+      },
+      onUidChange: (uid) => {
+        const shortUid = uid ? `${uid.slice(0, 6)}...` : '---';
+        this.playerUidBadge.textContent = `UID: ${shortUid}`;
+        this.playerUidBadge.title = `Anonymous Player UID: ${uid}`;
+      },
+    });
 
     if (this.nickname) {
       this.showStartScreen();
@@ -442,28 +638,6 @@ class SkyFlapGame {
       }
     });
 
-    this.clearScoresBtn.addEventListener('click', () => {
-      if (!this.awaitingClearConfirm) {
-        this.awaitingClearConfirm = true;
-        this.clearScoresBtn.textContent = 'CONFIRM?';
-        this.clearConfirmTimeout = window.setTimeout(() => {
-          this.awaitingClearConfirm = false;
-          this.clearScoresBtn.textContent = 'RESET LOCAL';
-        }, 3000);
-        return;
-      }
-
-      window.clearTimeout(this.clearConfirmTimeout);
-      this.awaitingClearConfirm = false;
-      this.clearScoresBtn.textContent = 'RESET LOCAL';
-      this.storage.clearLeaderboard();
-      this.personalBest = 0;
-      this.lastSubmittedEntryId = null;
-      this.sfx.playClick();
-      this._syncHeaderAndStats();
-      this._renderLeaderboard();
-    });
-
     // Unified Pointer Controls on Canvas (mouse + touch)
     this.canvas.addEventListener('pointerdown', (e) => {
       e.preventDefault();
@@ -515,6 +689,23 @@ class SkyFlapGame {
     });
   }
 
+  _syncCloudStatusUI(status, note) {
+    const isCloud = status === 'CLOUD';
+    this.cloudStatusBadge.textContent = isCloud ? 'CLOUD' : 'OFFLINE';
+    this.cloudStatusBadge.classList.toggle('status-cloud', isCloud);
+    this.cloudStatusBadge.classList.toggle('status-offline', !isCloud);
+    this.cloudStatusNote.textContent = note;
+  }
+
+  _refreshActivePersonalBest() {
+    if (this.cloud.status === 'CLOUD' && this.cloudBest !== null) {
+      this.personalBest = this.cloudBest;
+    } else {
+      this.personalBest = this.offlineBest;
+    }
+    this._syncHeaderAndStats();
+  }
+
   _syncAudioUI() {
     const muted = this.sfx.isMuted();
     this.muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
@@ -546,13 +737,16 @@ class SkyFlapGame {
   }
 
   _renderLeaderboard() {
-    const entries = this.storage.getLeaderboard();
+    const entries = this.leaderboardEntries;
     this.leaderboardList.innerHTML = '';
 
     if (entries.length === 0) {
       const empty = document.createElement('li');
       empty.className = 'leaderboard-empty';
-      empty.textContent = 'No local runs yet. Complete a flight to set the first LOCAL record!';
+      empty.textContent =
+        this.cloud.status === 'CLOUD'
+          ? 'No global scores yet. Complete a flight to claim #1!'
+          : 'Offline mode: Global leaderboard unavailable. Local play remains active!';
       this.leaderboardList.appendChild(empty);
       return;
     }
@@ -561,7 +755,7 @@ class SkyFlapGame {
       const row = document.createElement('li');
       row.className = 'lb-row';
       if (index === 0) row.classList.add('is-top-1');
-      if (entry.id === this.lastSubmittedEntryId || (this.nickname && entry.nickname === this.nickname)) {
+      if (this.cloud.uid && entry.uid === this.cloud.uid) {
         row.classList.add('is-current-pilot');
       }
 
@@ -572,16 +766,17 @@ class SkyFlapGame {
       const nameWrap = document.createElement('div');
       const nameEl = document.createElement('div');
       nameEl.className = 'lb-name';
-      nameEl.textContent = entry.nickname;
+      nameEl.textContent = entry.playerName;
       const metaEl = document.createElement('div');
       metaEl.className = 'lb-meta';
-      metaEl.textContent = `LVL ${entry.level || 1}`;
+      const tier = getMedalForScore(entry.bestScore);
+      const isSelf = this.cloud.uid && entry.uid === this.cloud.uid;
+      metaEl.textContent = isSelf ? 'YOU' : tier ? tier.name : 'PILOT';
       nameWrap.appendChild(nameEl);
       nameWrap.appendChild(metaEl);
 
       const medalDot = document.createElement('span');
       medalDot.className = 'medal-dot';
-      const tier = MEDAL_TIERS.find((t) => t.id === entry.medal);
       if (tier) {
         medalDot.classList.add(tier.id);
         medalDot.textContent = tier.short;
@@ -593,7 +788,7 @@ class SkyFlapGame {
 
       const scoreEl = document.createElement('span');
       scoreEl.className = 'lb-score';
-      scoreEl.textContent = String(entry.score);
+      scoreEl.textContent = String(entry.bestScore);
 
       row.appendChild(rank);
       row.appendChild(nameWrap);
@@ -736,19 +931,39 @@ class SkyFlapGame {
     this.sfx.playCrash();
     this._spawnExplosionParticles();
 
-    const result = this.storage.submitRun({
-      nickname: this.nickname,
-      score: this.score,
-      level: this.level,
-    });
-
-    this.personalBest = result.personalBest;
-    this.lastSubmittedEntryId = result.entryId;
+    const prevBest = this.personalBest;
+    const isNewBest = this.score > prevBest;
+    if (isNewBest) {
+      this.personalBest = this.score;
+      if (this.cloud.status === 'CLOUD') {
+        this.cloudBest = this.score;
+      } else {
+        this.offlineBest = this.score;
+        this.storage.setPersonalBest(this.score);
+      }
+    }
 
     this._syncHeaderAndStats();
-    this._renderLeaderboard();
-    this._populateGameOverModal(result.isNewBest);
+    this._populateGameOverModal(isNewBest);
     this.gameOverScreen.classList.remove('hidden');
+
+    if (isNewBest && this.score > 0) {
+      this.cloud
+        .submitPersonalBest({
+          playerName: this.nickname,
+          score: this.score,
+        })
+        .then((res) => {
+          if (res.synced && res.bestScore > this.personalBest) {
+            this.cloudBest = res.bestScore;
+            this.personalBest = res.bestScore;
+            this._syncHeaderAndStats();
+            if (this.state === 'gameover') {
+              this.finalBest.textContent = String(this.personalBest);
+            }
+          }
+        });
+    }
   }
 
   _populateGameOverModal(isNewBest) {
